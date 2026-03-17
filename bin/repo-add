@@ -1,0 +1,497 @@
+#!/usr/bin/env bash
+# repo-add — Add mirrored repositories to a Debian/Ubuntu or RHEL/Fedora machine
+# Works interactively (whiptail TUI) or non-interactively via CLI flags.
+# Client-side tool: does NOT require /opt/repomirror to be present locally.
+set -euo pipefail
+
+# ── Defaults ──────────────────────────────────────────────────────────────────
+MIRROR_INDEX_URL="${MIRROR_INDEX_URL:-}"
+INDEX_CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/repomirror"
+INDEX_CACHE_FILE="${INDEX_CACHE_DIR}/index.json"
+INDEX_CACHE_TTL=3600
+DRY_RUN=false
+NON_INTERACTIVE=false
+FORCE=false
+USE_PLAIN_MENU=false
+
+# apt paths (deb clients)
+SOURCES_DIR="/etc/apt/sources.list.d"
+APT_KEYS_DIR="/etc/apt/trusted.gpg.d"
+# dnf paths (rpm clients)
+YUM_REPOS_DIR="/etc/yum.repos.d"
+RPM_KEYS_DIR="/etc/pki/rpm-gpg"
+
+# ── Colours ───────────────────────────────────────────────────────────────────
+RED='\033[0;31m'; YELLOW='\033[1;33m'; GREEN='\033[0;32m'
+CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
+
+log()  { echo -e "${CYAN}[repo-add]${RESET} $*"; }
+info() { echo -e "${GREEN}✓${RESET} $*"; }
+warn() { echo -e "${YELLOW}⚠${RESET} $*" >&2; }
+err()  { echo -e "${RED}✗${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
+
+# ── Usage ─────────────────────────────────────────────────────────────────────
+usage() {
+cat <<EOF
+${BOLD}repo-add${RESET} — Add mirrored repositories to this machine
+
+${BOLD}USAGE${RESET}
+  repo-add                        Interactive TUI to browse and add repos
+  repo-add REPO_NAME...           Add specific repos non-interactively
+  repo-add --list                 List all available repositories
+  repo-add --remove REPO_NAME     Remove a previously-added repository
+
+${BOLD}OPTIONS${RESET}
+  -u, --url URL     Mirror server base URL (or set \$MIRROR_INDEX_URL)
+  -n, --dry-run     Show what would happen without making changes
+  -f, --force       Overwrite existing sources/keys
+  -y, --yes         Non-interactive: skip confirmation prompts
+  --no-cache        Re-fetch index even if recently cached
+  --list            List available repositories
+  --remove REPO     Remove a repository and its GPG key
+  -h, --help        Show this help
+
+${BOLD}ENVIRONMENT${RESET}
+  MIRROR_INDEX_URL  Base URL of the mirror server
+                    e.g. http://mirror.internal
+                    The tool appends /mirrors/_index/index.json automatically.
+
+${BOLD}EXAMPLES${RESET}
+  repo-add                                   # Interactive TUI
+  repo-add nginx docker                      # Non-interactive
+  repo-add --dry-run nginx                   # Preview
+  repo-add --remove nginx                    # Remove
+  MIRROR_INDEX_URL=http://10.0.0.5 repo-add  # Custom mirror
+EOF
+}
+
+# ── Argument parsing ──────────────────────────────────────────────────────────
+SELECTED_REPOS=()
+REMOVE_REPO=""
+LIST_ONLY=false
+NO_CACHE=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -u|--url)     MIRROR_INDEX_URL="$2"; shift 2 ;;
+    -n|--dry-run) DRY_RUN=true;          shift   ;;
+    -f|--force)   FORCE=true;            shift   ;;
+    -y|--yes)     NON_INTERACTIVE=true;  shift   ;;
+    --no-cache)   NO_CACHE=true;         shift   ;;
+    --list)       LIST_ONLY=true;        shift   ;;
+    --remove)     REMOVE_REPO="$2";      shift 2 ;;
+    -h|--help)    usage; exit 0          ;;
+    -*)           die "Unknown option: $1. Use --help." ;;
+    *)            SELECTED_REPOS+=("$1"); shift  ;;
+  esac
+done
+
+[[ ${#SELECTED_REPOS[@]} -gt 0 ]] && NON_INTERACTIVE=true
+
+# ── Dependency check ──────────────────────────────────────────────────────────
+check_deps() {
+  local missing=()
+  for cmd in curl jq; do
+    command -v "${cmd}" &>/dev/null || missing+=("${cmd}")
+  done
+  [[ ${#missing[@]} -gt 0 ]] && \
+    die "Missing required tools: ${missing[*]}. Install with: sudo apt install ${missing[*]}"
+
+  if ! ${NON_INTERACTIVE}; then
+    if ! command -v whiptail &>/dev/null && ! command -v dialog &>/dev/null; then
+      warn "whiptail/dialog not found — using plain text menu"
+      USE_PLAIN_MENU=true
+    fi
+  fi
+}
+
+detect_pkg_manager() {
+  if command -v apt-get &>/dev/null; then   echo "deb"
+  elif command -v dnf &>/dev/null;    then  echo "rpm"
+  elif command -v yum &>/dev/null;    then  echo "rpm"
+  else                                      echo "unknown"
+  fi
+}
+
+# ── Mirror URL / index fetching ───────────────────────────────────────────────
+resolve_index_url() {
+  if [[ -z "${MIRROR_INDEX_URL}" ]]; then
+    local saved="/etc/repomirror/mirror-url"
+    if [[ -f "${saved}" ]]; then
+      MIRROR_INDEX_URL=$(cat "${saved}")
+    else
+      read -rp "Enter mirror server URL (e.g. http://mirror.internal): " MIRROR_INDEX_URL
+    fi
+  fi
+  MIRROR_INDEX_URL="${MIRROR_INDEX_URL%/}"
+  INDEX_JSON_URL="${MIRROR_INDEX_URL}/mirrors/_index/index.json"
+}
+
+fetch_index() {
+  mkdir -p "${INDEX_CACHE_DIR}"
+
+  if ! ${NO_CACHE} && [[ -f "${INDEX_CACHE_FILE}" ]]; then
+    local age=$(( $(date +%s) - $(stat -c %Y "${INDEX_CACHE_FILE}") ))
+    if [[ ${age} -lt ${INDEX_CACHE_TTL} ]]; then
+      return 0
+    fi
+  fi
+
+  log "Fetching index from ${INDEX_JSON_URL}…"
+  if ! curl -fsSL --connect-timeout 10 "${INDEX_JSON_URL}" -o "${INDEX_CACHE_FILE}"; then
+    [[ -f "${INDEX_CACHE_FILE}" ]] && {
+      warn "Could not reach mirror server — using cached index"
+      return 0
+    }
+    die "Failed to fetch index from ${INDEX_JSON_URL}"
+  fi
+  info "Index fetched ($(jq '.repositories | length' "${INDEX_CACHE_FILE}") repos available)"
+}
+
+get_repos() {
+  jq -r '.repositories[] | [.name, .description, .suite, .components, .arch, .gpg_key_url, .last_sync, .repo_type, (.tags | join(","))] | @tsv' \
+    "${INDEX_CACHE_FILE}"
+}
+
+get_repo_field() {
+  local name="$1" field="$2"
+  jq -r --arg n "${name}" --arg f "${field}" \
+    '.repositories[] | select(.name==$n) | .[$f] // ""' "${INDEX_CACHE_FILE}"
+}
+
+mirror_base() {
+  local mb
+  mb=$(jq -r '.mirror_base_url // ""' "${INDEX_CACHE_FILE}")
+  echo "${mb:-${MIRROR_INDEX_URL}}"
+}
+
+# ── Install a repository (dispatches on repo_type) ────────────────────────────
+install_repo() {
+  local name="$1"
+  local repo_type
+  repo_type=$(get_repo_field "${name}" "repo_type")
+  repo_type="${repo_type:-deb}"
+
+  case "${repo_type}" in
+    deb) install_repo_deb "${name}" ;;
+    rpm) install_repo_rpm "${name}" ;;
+    *)   die "Unknown repo_type '${repo_type}' for '${name}'" ;;
+  esac
+}
+
+# ── DEB install ───────────────────────────────────────────────────────────────
+install_repo_deb() {
+  local name="$1"
+  local sources_file="${SOURCES_DIR}/${name}.list"
+  local key_file="${APT_KEYS_DIR}/${name}.gpg"
+
+  local suite;        suite=$(get_repo_field "${name}" "suite")
+  [[ -n "${suite}" ]] || die "Repository '${name}' not found in index"
+  local components;   components=$(get_repo_field "${name}" "components")
+  local arch;         arch=$(get_repo_field "${name}" "arch")
+  local gpg_url;      gpg_url=$(get_repo_field "${name}" "gpg_key_url")
+  local mirror_path;  mirror_path=$(get_repo_field "${name}" "mirror_path")
+  local base;         base=$(mirror_base)
+  local repo_url="${base}/mirrors/${mirror_path}"
+
+  echo ""
+  echo -e "${BOLD}Repository (deb):${RESET} ${name}"
+  echo -e "  Suite:      ${suite}"
+  echo -e "  Components: ${components}"
+  echo -e "  Arch:       ${arch}"
+  echo -e "  URL:        ${repo_url}"
+
+  if ! ${NON_INTERACTIVE} && ! ${DRY_RUN}; then
+    read -rp "Install this repository? [Y/n] " answer
+    [[ "${answer,,}" == "n" ]] && { log "Skipped."; return 0; }
+  fi
+
+  [[ ${EUID} -eq 0 ]] || ! ${DRY_RUN} && [[ ${EUID} -ne 0 ]] && \
+    die "Root privileges required. Re-run with sudo."
+
+  # GPG key
+  if [[ -n "${gpg_url}" ]]; then
+    local full_key_url="${base}/${gpg_url}"
+    if [[ -f "${key_file}" ]] && ! ${FORCE}; then
+      info "GPG key already present: ${key_file}"
+    elif ${DRY_RUN}; then
+      log "[dry-run] Would install GPG key: ${full_key_url} → ${key_file}"
+    else
+      log "Installing GPG key…"
+      if curl -fsSL --connect-timeout 10 "${full_key_url}" \
+           | gpg --dearmor > "${key_file}.tmp" 2>/dev/null; then
+        mv "${key_file}.tmp" "${key_file}"
+      else
+        curl -fsSL --connect-timeout 10 "${full_key_url}" -o "${key_file}"
+      fi
+      chmod 644 "${key_file}"
+      info "GPG key installed: ${key_file}"
+    fi
+  fi
+
+  # sources.list entry
+  local signed_by=""
+  [[ -n "${gpg_url}" ]] && signed_by=" signed-by=${key_file}"
+  local sources_line="deb [arch=${arch}${signed_by}] ${repo_url} ${suite} ${components}"
+
+  if [[ -f "${sources_file}" ]] && ! ${FORCE}; then
+    info "Sources file already exists: ${sources_file}"
+  elif ${DRY_RUN}; then
+    log "[dry-run] Would write ${sources_file}:"
+    echo "  ${sources_line}"
+  else
+    { echo "# Added by repo-add on $(date -Iseconds)"; echo "${sources_line}"; } \
+      > "${sources_file}"
+    chmod 644 "${sources_file}"
+    info "Sources entry written: ${sources_file}"
+  fi
+
+  if ! ${DRY_RUN}; then
+    log "Running apt update…"
+    apt-get update \
+      -o "Dir::Etc::sourcelist=${sources_file}" \
+      -o "Dir::Etc::sourcelistparts=/dev/null" \
+      -o "APT::Get::List-Cleanup=0" 2>&1 | tail -5 || true
+    info "Done! Install packages with: sudo apt install <package>"
+  fi
+}
+
+# ── RPM install ───────────────────────────────────────────────────────────────
+install_repo_rpm() {
+  local name="$1"
+  local repo_file="${YUM_REPOS_DIR}/${name}.repo"
+  local key_file="${RPM_KEYS_DIR}/RPM-GPG-KEY-${name}"
+
+  local suite;        suite=$(get_repo_field "${name}" "suite")
+  [[ -n "${suite}" ]] || die "Repository '${name}' not found in index"
+  local arch;         arch=$(get_repo_field "${name}" "arch")
+  local gpg_url;      gpg_url=$(get_repo_field "${name}" "gpg_key_url")
+  local mirror_path;  mirror_path=$(get_repo_field "${name}" "mirror_path")
+  local base;         base=$(mirror_base)
+  local repo_url="${base}/mirrors/${mirror_path}"
+
+  if ! command -v dnf &>/dev/null && ! command -v yum &>/dev/null; then
+    warn "This is an RPM repository but this machine doesn't appear to use dnf/yum."
+    if ! ${NON_INTERACTIVE}; then
+      read -rp "Continue anyway? [y/N] " answer
+      [[ "${answer,,}" == "y" ]] || { log "Aborted."; return 0; }
+    fi
+  fi
+
+  echo ""
+  echo -e "${BOLD}Repository (rpm):${RESET} ${name}"
+  echo -e "  URL:  ${repo_url}"
+  echo -e "  Arch: ${arch}"
+
+  if ! ${NON_INTERACTIVE} && ! ${DRY_RUN}; then
+    read -rp "Install this repository? [Y/n] " answer
+    [[ "${answer,,}" == "n" ]] && { log "Skipped."; return 0; }
+  fi
+
+  [[ ${EUID} -eq 0 ]] || ! ${DRY_RUN} && [[ ${EUID} -ne 0 ]] && \
+    die "Root privileges required. Re-run with sudo."
+
+  # GPG key
+  if [[ -n "${gpg_url}" ]]; then
+    local full_key_url="${base}/${gpg_url}"
+    if [[ -f "${key_file}" ]] && ! ${FORCE}; then
+      info "GPG key already present: ${key_file}"
+    elif ${DRY_RUN}; then
+      log "[dry-run] Would install RPM GPG key → ${key_file}"
+    else
+      log "Installing GPG key…"
+      mkdir -p "${RPM_KEYS_DIR}"
+      curl -fsSL --connect-timeout 10 "${full_key_url}" -o "${key_file}"
+      chmod 644 "${key_file}"
+      rpm --import "${key_file}"
+      info "GPG key installed and imported: ${key_file}"
+    fi
+  fi
+
+  # .repo file
+  if [[ -f "${repo_file}" ]] && ! ${FORCE}; then
+    info "Repo file already exists: ${repo_file}"
+  elif ${DRY_RUN}; then
+    log "[dry-run] Would write ${repo_file}"
+  else
+    {
+      echo "# Added by repo-add on $(date -Iseconds)"
+      echo "[${name}]"
+      echo "name=${name}"
+      echo "baseurl=${repo_url}"
+      echo "enabled=1"
+      if [[ -n "${gpg_url}" ]]; then
+        echo "gpgcheck=1"
+        echo "gpgkey=file://${key_file}"
+      else
+        echo "gpgcheck=0"
+      fi
+      echo "metadata_expire=21600"
+    } > "${repo_file}"
+    chmod 644 "${repo_file}"
+    info "Repo file written: ${repo_file}"
+  fi
+
+  if ! ${DRY_RUN}; then
+    log "Running dnf makecache…"
+    dnf makecache --repo="${name}" -q 2>&1 | tail -3 || true
+    info "Done! Install packages with: sudo dnf install <package>"
+  fi
+}
+
+# ── Remove a repository ───────────────────────────────────────────────────────
+remove_repo() {
+  local name="$1"
+  local repo_type
+  repo_type=$(get_repo_field "${name}" "repo_type")
+  repo_type="${repo_type:-deb}"
+  local removed=false
+
+  local -a candidates=()
+  if [[ "${repo_type}" == "rpm" ]]; then
+    candidates=("${YUM_REPOS_DIR}/${name}.repo" "${RPM_KEYS_DIR}/RPM-GPG-KEY-${name}")
+  else
+    candidates=("${SOURCES_DIR}/${name}.list" "${APT_KEYS_DIR}/${name}.gpg")
+  fi
+
+  for f in "${candidates[@]}"; do
+    if [[ -f "${f}" ]]; then
+      if ${DRY_RUN}; then
+        log "[dry-run] Would remove: ${f}"
+      else
+        rm "${f}"
+        info "Removed: ${f}"
+      fi
+      removed=true
+    fi
+  done
+
+  ${removed} || warn "No files found for '${name}' — already removed?"
+
+  if ! ${DRY_RUN}; then
+    if [[ "${repo_type}" == "rpm" ]]; then
+      dnf clean all --quiet 2>/dev/null || true
+    else
+      apt-get update -q 2>/dev/null || true
+    fi
+  fi
+}
+
+# ── List repos ────────────────────────────────────────────────────────────────
+list_repos() {
+  echo ""
+  printf "${BOLD}%-25s %-5s %-20s %-14s %s${RESET}\n" "NAME" "TYPE" "SUITE" "LAST SYNC" "DESCRIPTION"
+  printf "%-25s %-5s %-20s %-14s %s\n" \
+    "─────────────────────────" "─────" "────────────────────" "──────────────" "──────────────────────────"
+  while IFS=$'\t' read -r name desc suite comps arch gpg_url last_sync rtype tags; do
+    local sync_short="—"
+    [[ -n "${last_sync}" ]] && \
+      sync_short=$(date -d "${last_sync}" '+%b %d %H:%M' 2>/dev/null || echo "${last_sync:0:10}")
+    printf "%-25s %-5s %-20s %-14s %s\n" \
+      "${name}" "${rtype:-deb}" "${suite}" "${sync_short}" "${desc:-}"
+  done < <(get_repos)
+  echo ""
+}
+
+# ── TUI (whiptail/dialog) ─────────────────────────────────────────────────────
+tui_select() {
+  local -a menu_items=()
+  while IFS=$'\t' read -r name desc suite comps arch gpg_url last_sync rtype tags; do
+    local marker=""
+    if [[ -f "${SOURCES_DIR}/${name}.list" ]] || [[ -f "${YUM_REPOS_DIR}/${name}.repo" ]]; then
+      marker=" [installed]"
+    fi
+    menu_items+=("${name}" "[${rtype:-deb}] ${desc:-${suite}}${marker}" "OFF")
+  done < <(get_repos)
+
+  [[ ${#menu_items[@]} -eq 0 ]] && die "No repositories found in index"
+
+  local tui_cmd="whiptail"
+  command -v whiptail &>/dev/null || tui_cmd="dialog"
+
+  local selected
+  selected=$(
+    ${tui_cmd} \
+      --title "Repository Mirror — $(mirror_base)" \
+      --backtitle "repo-add  |  SPACE=select  ENTER=confirm  q=quit" \
+      --checklist "Select repositories to install:" \
+      22 72 14 \
+      "${menu_items[@]}" \
+      3>&1 1>&2 2>&3
+  ) || { log "Cancelled."; exit 0; }
+
+  selected="${selected//\"/}"
+  [[ -z "${selected}" ]] && { log "Nothing selected."; exit 0; }
+
+  for repo in ${selected}; do
+    install_repo "${repo}"
+  done
+}
+
+# ── Plain text menu ───────────────────────────────────────────────────────────
+plain_menu() {
+  local -a names=() descs=() types=()
+
+  while IFS=$'\t' read -r name desc suite _ _ _ _ rtype _; do
+    names+=("${name}")
+    descs+=("${desc:-${suite}}")
+    types+=("${rtype:-deb}")
+  done < <(get_repos)
+
+  echo ""
+  echo -e "${BOLD}Available Repositories${RESET}"
+  echo "────────────────────────────────────────────────────"
+  for i in "${!names[@]}"; do
+    local marker=""
+    if [[ -f "${SOURCES_DIR}/${names[$i]}.list" ]] || \
+       [[ -f "${YUM_REPOS_DIR}/${names[$i]}.repo" ]]; then
+      marker=" ${GREEN}[installed]${RESET}"
+    fi
+    printf "  %2d) %-25s [%-3s] %s%b\n" \
+      "$((i+1))" "${names[$i]}" "${types[$i]}" "${descs[$i]}" "${marker}"
+  done
+  echo ""
+  read -rp "Enter numbers to install (e.g. 1 3 5), or q to quit: " choices
+  [[ "${choices}" == "q" ]] && exit 0
+
+  for choice in ${choices}; do
+    if [[ "${choice}" =~ ^[0-9]+$ ]] \
+       && [[ "${choice}" -ge 1 ]] \
+       && [[ "${choice}" -le "${#names[@]}" ]]; then
+      install_repo "${names[$((choice-1))]}"
+    else
+      warn "Invalid selection: ${choice}"
+    fi
+  done
+}
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+check_deps
+resolve_index_url
+fetch_index
+
+if [[ -n "${REMOVE_REPO}" ]]; then
+  [[ ${EUID} -eq 0 ]] || ! ${DRY_RUN} && [[ ${EUID} -ne 0 ]] && die "sudo required"
+  remove_repo "${REMOVE_REPO}"
+  exit 0
+fi
+
+if ${LIST_ONLY}; then
+  list_repos
+  exit 0
+fi
+
+if [[ ${#SELECTED_REPOS[@]} -gt 0 ]]; then
+  for repo in "${SELECTED_REPOS[@]}"; do
+    install_repo "${repo}"
+  done
+  exit 0
+fi
+
+# Interactive
+if ${USE_PLAIN_MENU}; then
+  plain_menu
+else
+  tui_select
+fi

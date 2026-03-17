@@ -1,0 +1,32 @@
+# conf.d/rocky9-baseos.conf.example — Rocky Linux 9 BaseOS
+# Copy to conf.d/rocky9-baseos.conf (remove .example) to activate.
+# No subscription required.
+#
+# Approximate sizes (x86_64):
+#   BaseOS ~3 GB  |  AppStream ~8 GB  |  CRB ~2 GB  |  Extras ~50 MB
+#
+# Fetch the GPG key with:
+#   curl -fsSL https://dl.rockylinux.org/pub/rocky/RPM-GPG-KEY-Rocky-9 \
+#     -o /opt/repomirror/keys/rocky9.asc
+
+REPO_TYPE="rpm"
+REPO_NAME="rocky9-baseos"
+REPO_DESC="Rocky Linux 9 BaseOS"
+REPO_URL="https://dl.rockylinux.org/pub/rocky/9/BaseOS/x86_64/os/"
+REPO_GPG_KEY="/opt/repomirror/keys/rocky9.asc"
+REPO_GPG_CHECK="true"
+REPO_ARCH="x86_64 aarch64"
+REPO_SUITE="rocky9-baseos"
+REPO_COMPONENTS="Packages"
+REPO_ENABLED="true"
+REPO_NEWEST_ONLY="false"
+REPO_DELETE_OLD="false"
+REPO_TAGS="rocky,rhel-compatible"
+# REPO_EXTRA_REPOSYNC_OPTS=""
+
+# Other Rocky repos — copy this file and adjust:
+#   AppStream: REPO_URL="https://dl.rockylinux.org/pub/rocky/9/AppStream/x86_64/os/"
+#   Extras:    REPO_URL="https://dl.rockylinux.org/pub/rocky/9/extras/x86_64/os/"
+#   CRB:       REPO_URL="https://dl.rockylinux.org/pub/rocky/9/CRB/x86_64/os/"
+#   Rocky 8:   REPO_URL="https://dl.rockylinux.org/pub/rocky/8/BaseOS/x86_64/os/"
+#              REPO_GPG_KEY="/opt/repomirror/keys/rocky8.asc"

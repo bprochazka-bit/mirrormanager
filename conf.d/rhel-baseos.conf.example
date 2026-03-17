@@ -1,0 +1,30 @@
+# conf.d/rhel-baseos.conf.example — Red Hat Enterprise Linux 9 BaseOS
+# Copy to conf.d/rhel-baseos.conf (remove .example) to activate.
+#
+# REQUIRES: RHEL subscription entitlement certificates installed via:
+#   rhel-cert-install --import /path/to/rhel-certs.tar.gz
+#
+# On a registered RHEL system, list available repo IDs with:
+#   subscription-manager repos --list
+
+REPO_TYPE="rpm"
+REPO_NAME="rhel-baseos"
+REPO_DESC="RHEL 9 BaseOS"
+REPO_REPOID="rhel-9-for-x86_64-baseos-rpms"
+REPO_URL="https://cdn.redhat.com/content/dist/rhel9/9/x86_64/baseos/os"
+REPO_RHEL_CERT="/opt/repomirror/keys/rhel-certs/entitlement.pem"
+REPO_RHEL_KEY="/opt/repomirror/keys/rhel-certs/entitlement-key.pem"
+REPO_GPG_KEY="/opt/repomirror/keys/redhat-release.asc"
+REPO_GPG_CHECK="true"
+REPO_ARCH="x86_64"
+REPO_SUITE="rhel-9-baseos"
+REPO_COMPONENTS="Packages"
+REPO_ENABLED="true"
+REPO_NEWEST_ONLY="false"
+REPO_DELETE_OLD="false"
+REPO_TAGS="rhel,redhat,baseos"
+# REPO_EXTRA_REPOSYNC_OPTS=""
+
+# Fetch the Red Hat GPG key with:
+#   curl -fsSL https://www.redhat.com/security/team/key/RPM-GPG-KEY-redhat-release \
+#     -o /opt/repomirror/keys/redhat-release.asc

@@ -1,0 +1,12 @@
+[Unit]
+Description=Repository Mirror Sync — scheduled run
+Documentation=file:///opt/repomirror/docs/README.md
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:00:00
+RandomizedDelaySec=900
+Persistent=true
+Unit=mirror-sync.service
+
+[Install]
+WantedBy=timers.target

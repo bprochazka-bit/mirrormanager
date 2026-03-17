@@ -1,0 +1,20 @@
+[Unit]
+Description=Repository Mirror Sync
+Documentation=file:///opt/repomirror/docs/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=mirror
+Group=mirror
+ExecStart=/opt/repomirror/bin/mirror-sync
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=6h
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+[Install]
+WantedBy=multi-user.target

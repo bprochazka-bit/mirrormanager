@@ -1,0 +1,19 @@
+# conf.d/nginx.conf.example — Example deb repository configuration
+# Copy to conf.d/nginx.conf (remove .example) to activate.
+#
+# Fetch the nginx GPG key first:
+#   curl -fsSL https://nginx.org/keys/nginx_signing.key \
+#     -o /opt/repomirror/keys/nginx.asc
+
+REPO_TYPE="deb"
+REPO_NAME="nginx"
+REPO_DESC="Official nginx stable packages for Ubuntu"
+REPO_URL="http://nginx.org/packages/ubuntu"
+REPO_SUITE="jammy"
+REPO_COMPONENTS="nginx"
+REPO_ARCH="amd64 arm64"
+REPO_METHOD="http"
+REPO_GPG_KEY="/opt/repomirror/keys/nginx.asc"
+REPO_ENABLED="true"
+REPO_TAGS="web,proxy"
+# REPO_EXTRA_DEBMIRROR_OPTS=""

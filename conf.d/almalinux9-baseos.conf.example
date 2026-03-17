@@ -1,0 +1,30 @@
+# conf.d/almalinux9-baseos.conf.example — AlmaLinux 9 BaseOS
+# Copy to conf.d/almalinux9-baseos.conf (remove .example) to activate.
+# No subscription required.
+#
+# Approximate sizes (x86_64 + aarch64):
+#   BaseOS ~3 GB  |  AppStream ~8 GB  |  CRB ~2 GB  |  Extras ~100 MB
+#
+# Fetch the GPG key with:
+#   curl -fsSL https://repo.almalinux.org/almalinux/RPM-GPG-KEY-AlmaLinux-9 \
+#     -o /opt/repomirror/keys/almalinux9.asc
+
+REPO_TYPE="rpm"
+REPO_NAME="almalinux9-baseos"
+REPO_DESC="AlmaLinux 9 BaseOS"
+REPO_URL="https://repo.almalinux.org/almalinux/9/BaseOS/x86_64/os/"
+REPO_GPG_KEY="/opt/repomirror/keys/almalinux9.asc"
+REPO_GPG_CHECK="true"
+REPO_ARCH="x86_64 aarch64"
+REPO_SUITE="almalinux9-baseos"
+REPO_COMPONENTS="Packages"
+REPO_ENABLED="true"
+REPO_NEWEST_ONLY="false"
+REPO_DELETE_OLD="false"
+REPO_TAGS="almalinux,rhel-compatible"
+# REPO_EXTRA_REPOSYNC_OPTS=""
+
+# Other AlmaLinux repos — copy this file and adjust:
+#   AppStream: REPO_URL="https://repo.almalinux.org/almalinux/9/AppStream/x86_64/os/"
+#   Extras:    REPO_URL="https://repo.almalinux.org/almalinux/9/extras/x86_64/os/"
+#   CRB:       REPO_URL="https://repo.almalinux.org/almalinux/9/CRB/x86_64/os/"

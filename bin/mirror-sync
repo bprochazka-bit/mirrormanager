@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# mirror-sync — Debian/Ubuntu + RPM repository mirroring tool
+# Part of repomirror — self-contained under /opt/repomirror
+set -euo pipefail
+
+# ── Resolve installation root from this script's location ────────────────────
+INSTALL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# ── Defaults (all relative to INSTALL_ROOT) ───────────────────────────────────
+CONF_DIR="${CONF_DIR:-${INSTALL_ROOT}/conf.d}"
+MIRROR_BASE="${MIRROR_BASE:-${INSTALL_ROOT}/mirrors}"
+INDEX_DIR="${INDEX_DIR:-${INSTALL_ROOT}/mirrors/_index}"
+GPG_KEY_DIR="${GPG_KEY_DIR:-${INSTALL_ROOT}/mirrors/_keys}"
+LOG_DIR="${LOG_DIR:-${INSTALL_ROOT}/logs}"
+LIB_DIR="${INSTALL_ROOT}/lib"
+PARALLEL_JOBS="${PARALLEL_JOBS:-1}"
+DRY_RUN=false
+VERBOSE=false
+FORCE=false
+SELECTED_REPOS=()
+
+# Load global config if present (may override above defaults)
+GLOBAL_CONF="${INSTALL_ROOT}/mirror-sync.conf"
+# shellcheck source=/dev/null
+[[ -f "${GLOBAL_CONF}" ]] && source "${GLOBAL_CONF}"
+
+# ── Colours ───────────────────────────────────────────────────────────────────
+RED='\033[0;31m'; YELLOW='\033[1;33m'; GREEN='\033[0;32m'
+CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
+
+log()  { echo -e "${CYAN}[$(date '+%H:%M:%S')]${RESET} $*"; }
+info() { echo -e "${GREEN}[INFO]${RESET} $*"; }
+warn() { echo -e "${YELLOW}[WARN]${RESET} $*" >&2; }
+err()  { echo -e "${RED}[ERROR]${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
+
+# ── Usage ─────────────────────────────────────────────────────────────────────
+usage() {
+cat <<EOF
+${BOLD}mirror-sync${RESET} — Repository mirror synchronisation tool
+
+${BOLD}USAGE${RESET}
+  mirror-sync [OPTIONS] [REPO_NAME...]
+
+  With no REPO_NAME arguments, all repos in conf.d/ are synced.
+
+${BOLD}OPTIONS${RESET}
+  -c, --conf-dir DIR       Config directory        (default: ${CONF_DIR})
+  -m, --mirror-dir DIR     Mirror root             (default: ${MIRROR_BASE})
+  -j, --jobs N             Parallel repo syncs     (default: ${PARALLEL_JOBS})
+  -n, --dry-run            Print what would run, don't execute
+  -f, --force              Re-mirror even if recently synced
+  -v, --verbose            Pass verbose flag to backend
+  --import-sources FILE    Import deb repos from a sources.list file
+  --import-repo FILE       Import RPM repos from a .repo file
+  --gpg-key FILE           GPG key to pair with --import-sources/--import-repo
+  --index-only             Rebuild index without syncing
+  --list                   List all configured repos and exit
+  -h, --help               Show this help
+
+${BOLD}PATHS${RESET}
+  Install root:  ${INSTALL_ROOT}
+  Config files:  ${CONF_DIR}/*.conf
+  Mirror data:   ${MIRROR_BASE}/
+  Index:         ${INDEX_DIR}/index.{json,html}
+  GPG keys:      ${GPG_KEY_DIR}/<repo>.gpg
+  Logs:          ${LOG_DIR}/<repo>.log
+  Global config: ${GLOBAL_CONF}
+
+${BOLD}EXAMPLES${RESET}
+  mirror-sync                                    # Sync all repos
+  mirror-sync nginx docker                       # Sync specific repos
+  mirror-sync --dry-run                          # Preview actions
+  mirror-sync --import-sources /etc/apt/sources.list --gpg-key /path/to/key.gpg
+  mirror-sync --import-repo /etc/yum.repos.d/myrepo.repo
+  mirror-sync --index-only                       # Rebuild HTML/JSON index only
+  mirror-sync --list                             # List configured repos
+EOF
+}
+
+# ── Argument parsing ──────────────────────────────────────────────────────────
+IMPORT_SOURCES=""
+IMPORT_REPO_FILE=""
+IMPORT_GPG_KEY=""
+INDEX_ONLY=false
+LIST_ONLY=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -c|--conf-dir)    CONF_DIR="$2";        shift 2 ;;
+    -m|--mirror-dir)  MIRROR_BASE="$2";     shift 2 ;;
+    -j|--jobs)        PARALLEL_JOBS="$2";   shift 2 ;;
+    -n|--dry-run)     DRY_RUN=true;         shift   ;;
+    -f|--force)       FORCE=true;           shift   ;;
+    -v|--verbose)     VERBOSE=true;         shift   ;;
+    --import-sources) IMPORT_SOURCES="$2";  shift 2 ;;
+    --import-repo)    IMPORT_REPO_FILE="$2";shift 2 ;;
+    --gpg-key)        IMPORT_GPG_KEY="$2";  shift 2 ;;
+    --index-only)     INDEX_ONLY=true;      shift   ;;
+    --list)           LIST_ONLY=true;       shift   ;;
+    -h|--help)        usage; exit 0         ;;
+    -*)               die "Unknown option: $1. Use --help for usage." ;;
+    *)                SELECTED_REPOS+=("$1"); shift  ;;
+  esac
+done
+
+# ── Source shared library ─────────────────────────────────────────────────────
+# shellcheck source=../lib/common.sh
+source "${LIB_DIR}/common.sh"
+
+# ── Main dispatch ─────────────────────────────────────────────────────────────
+mkdir -p "${MIRROR_BASE}" "${INDEX_DIR}" "${LOG_DIR}" "${GPG_KEY_DIR}"
+
+if [[ -n "${IMPORT_SOURCES}" ]]; then
+  import_sources_list "${IMPORT_SOURCES}" "${IMPORT_GPG_KEY}"
+  exit 0
+fi
+
+if [[ -n "${IMPORT_REPO_FILE}" ]]; then
+  # shellcheck source=../lib/rpm.sh
+  source "${LIB_DIR}/rpm.sh"
+  import_repo_file "${IMPORT_REPO_FILE}" "${IMPORT_GPG_KEY}"
+  exit 0
+fi
+
+if ${LIST_ONLY}; then
+  list_repos
+  exit 0
+fi
+
+if ${INDEX_ONLY}; then
+  build_index
+  exit 0
+fi
+
+# Determine repos to sync
+mapfile -t ALL_REPOS < <(find_repos)
+
+if [[ ${#SELECTED_REPOS[@]} -eq 0 ]]; then
+  REPOS_TO_SYNC=("${ALL_REPOS[@]}")
+else
+  REPOS_TO_SYNC=("${SELECTED_REPOS[@]}")
+fi
+
+if [[ ${#REPOS_TO_SYNC[@]} -eq 0 ]]; then
+  warn "No repos configured. Add .conf files to ${CONF_DIR}/ or use --import-sources / --import-repo."
+  exit 0
+fi
+
+log "Starting sync of ${#REPOS_TO_SYNC[@]} repo(s)"
+
+FAILED=()
+SUCCEEDED=()
+
+if [[ "${PARALLEL_JOBS}" -gt 1 ]]; then
+  export -f sync_repo sync_repo_deb log info warn err die load_repo_conf install_gpg_key
+  export MIRROR_BASE GPG_KEY_DIR LOG_DIR DRY_RUN VERBOSE FORCE CONF_DIR LIB_DIR
+  printf '%s\n' "${REPOS_TO_SYNC[@]}" | \
+    xargs -P "${PARALLEL_JOBS}" -I{} bash -c 'source "${LIB_DIR}/common.sh"; sync_repo "$@"' _ {}
+else
+  for repo in "${REPOS_TO_SYNC[@]}"; do
+    if sync_repo "${repo}"; then
+      SUCCEEDED+=("${repo}")
+    else
+      FAILED+=("${repo}")
+    fi
+  done
+fi
+
+build_index
+
+echo ""
+log "══════════════════════════════════════"
+log "Sync complete"
+[[ ${#SUCCEEDED[@]} -gt 0 ]] && info "✓ Succeeded: ${SUCCEEDED[*]}"
+[[ ${#FAILED[@]} -gt 0 ]]    && err  "✗ Failed:    ${FAILED[*]}"
+log "Index: ${INDEX_DIR}/index.html"
+log "══════════════════════════════════════"
+
+[[ ${#FAILED[@]} -eq 0 ]]

@@ -1,0 +1,33 @@
+# conf.d/fedora41.conf.example — Fedora 41
+# Copy to conf.d/fedora41.conf (remove .example) to activate.
+# No subscription required.
+#
+# ⚠ SIZE: Fedora Everything is ~200 GB per arch.
+#   Use REPO_NEWEST_ONLY="true" and limit REPO_ARCH to keep this manageable.
+#
+# Fetch the GPG key with:
+#   curl -fsSL https://fedoraproject.org/fedora.gpg \
+#     -o /opt/repomirror/keys/fedora41.gpg
+
+REPO_TYPE="rpm"
+REPO_NAME="fedora41"
+REPO_DESC="Fedora 41 (stable release)"
+# Metalink picks the fastest mirror automatically — preferred for Fedora
+REPO_METALINK="https://mirrors.fedoraproject.org/metalink?repo=fedora-41&arch=x86_64"
+REPO_GPG_KEY="/opt/repomirror/keys/fedora41.gpg"
+REPO_GPG_CHECK="true"
+REPO_ARCH="x86_64"
+REPO_SUITE="fedora41"
+REPO_COMPONENTS="Packages"
+REPO_ENABLED="true"
+REPO_NEWEST_ONLY="true"
+REPO_DELETE_OLD="true"
+REPO_TAGS="fedora"
+# REPO_EXTRA_REPOSYNC_OPTS=""
+
+# Other Fedora repos — copy this file and adjust:
+#   Updates: REPO_METALINK="https://mirrors.fedoraproject.org/metalink?repo=updates-released-f41&arch=x86_64"
+#   Fedora 40: REPO_METALINK="https://mirrors.fedoraproject.org/metalink?repo=fedora-40&arch=x86_64"
+#   EPEL 9:  REPO_METALINK="https://mirrors.fedoraproject.org/metalink?repo=epel-9&arch=x86_64"
+#            REPO_GPG_KEY="/opt/repomirror/keys/epel9.gpg"
+#            REPO_TAGS="epel,rhel-compatible"

@@ -1,0 +1,328 @@
+#!/usr/bin/env bash
+# rhel-cert-install — Manage RHEL subscription entitlement certificates
+# Part of repomirror — self-contained under /opt/repomirror
+#
+# WORKFLOW:
+#   1. On a registered RHEL system:
+#        rhel-cert-install --export /tmp/rhel-certs.tar.gz
+#        scp /tmp/rhel-certs.tar.gz mirror-server:/tmp/
+#
+#   2. On the mirror server:
+#        sudo rhel-cert-install --import /tmp/rhel-certs.tar.gz
+#        rhel-cert-install --status
+#        rhel-cert-install --validate
+set -euo pipefail
+
+# ── Resolve installation root ─────────────────────────────────────────────────
+INSTALL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# ── Paths ─────────────────────────────────────────────────────────────────────
+CERT_DIR="${RHEL_CERT_DIR:-${INSTALL_ROOT}/keys/rhel-certs}"
+RHEL_CERT_SRC="/etc/pki/entitlement"
+RHEL_CA_SRC="/etc/rhsm/ca/redhat-uep.pem"
+
+# ── Colours ───────────────────────────────────────────────────────────────────
+RED='\033[0;31m'; YELLOW='\033[1;33m'; GREEN='\033[0;32m'
+CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
+
+log()  { echo -e "${CYAN}[rhel-cert]${RESET} $*"; }
+info() { echo -e "${GREEN}✓${RESET} $*"; }
+warn() { echo -e "${YELLOW}⚠${RESET} $*" >&2; }
+err()  { echo -e "${RED}✗${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
+
+# ── Usage ─────────────────────────────────────────────────────────────────────
+usage() {
+cat <<EOF
+${BOLD}rhel-cert-install${RESET} — RHEL entitlement certificate manager
+
+${BOLD}USAGE${RESET}
+  # On a registered RHEL system — bundle and export certs:
+  rhel-cert-install --export /tmp/rhel-certs.tar.gz
+
+  # On the mirror server — install certs:
+  sudo rhel-cert-install --import /tmp/rhel-certs.tar.gz
+
+  # Inspect installed certs:
+  rhel-cert-install --status
+
+  # Test Red Hat CDN connectivity:
+  rhel-cert-install --validate [URL]
+
+  # Renewal guide:
+  rhel-cert-install --renew
+
+${BOLD}OPTIONS${RESET}
+  --export FILE     Export entitlement certs from this RHEL system to tarball
+  --import FILE     Import cert tarball on the mirror server
+  --status          Show installed certs, serials, and expiry dates
+  --validate [URL]  Test connectivity to Red Hat CDN using installed certs
+  --renew           Print step-by-step certificate renewal guide
+  --cert-dir DIR    Override cert directory (default: ${CERT_DIR})
+  -h, --help        Show this help
+
+${BOLD}CERT PATHS (after import)${RESET}
+  ${CERT_DIR}/entitlement.pem      ← set as REPO_RHEL_CERT in .conf files
+  ${CERT_DIR}/entitlement-key.pem  ← set as REPO_RHEL_KEY in .conf files
+  ${CERT_DIR}/redhat-uep.pem       ← Red Hat CA cert
+
+${BOLD}NOTES${RESET}
+  - Certs expire annually. Run --status regularly and set renewal reminders.
+  - The mirror server does NOT need subscription-manager installed.
+  - One cert pair typically covers all RHEL versions and architectures.
+EOF
+}
+
+# ── Export (run on RHEL system) ───────────────────────────────────────────────
+do_export() {
+  local outfile="$1"
+
+  [[ -d "${RHEL_CERT_SRC}" ]] || \
+    die "No entitlement certs found at ${RHEL_CERT_SRC}. Is this a registered RHEL system?"
+  [[ -f "${RHEL_CA_SRC}" ]] || \
+    die "Red Hat CA cert not found at ${RHEL_CA_SRC}"
+
+  local cert_count
+  cert_count=$(find "${RHEL_CERT_SRC}" -name '*.pem' ! -name '*-key.pem' | wc -l)
+  [[ ${cert_count} -gt 0 ]] || \
+    die "No entitlement certs in ${RHEL_CERT_SRC}. Run: subscription-manager attach --auto"
+
+  log "Found ${cert_count} entitlement certificate(s)"
+
+  local best_cert
+  best_cert=$(find "${RHEL_CERT_SRC}" -name '*.pem' ! -name '*-key.pem' \
+    | xargs -I{} openssl x509 -in {} -noout -enddate 2>/dev/null \
+    | sort -t= -k2 | tail -1 | cut -d: -f1 || \
+    find "${RHEL_CERT_SRC}" -name '*.pem' ! -name '*-key.pem' | head -1)
+
+  local serial="${best_cert%.pem}"
+  serial="${serial##*/}"
+  local best_key="${RHEL_CERT_SRC}/${serial}-key.pem"
+  [[ -f "${best_key}" ]] || die "Key not found for cert: ${best_cert}"
+
+  local expiry
+  expiry=$(openssl x509 -in "${best_cert}" -noout -enddate 2>/dev/null \
+    | cut -d= -f2 || echo "unknown")
+  info "Certificate serial: ${serial}"
+  info "Expiry: ${expiry}"
+
+  local tmpdir
+  tmpdir=$(mktemp -d)
+  trap "rm -rf '${tmpdir}'" EXIT
+
+  cp "${best_cert}"   "${tmpdir}/entitlement.pem"
+  cp "${best_key}"    "${tmpdir}/entitlement-key.pem"
+  cp "${RHEL_CA_SRC}" "${tmpdir}/redhat-uep.pem"
+
+  {
+    echo "# RHEL entitlement cert export"
+    echo "exported=$(date -Iseconds)"
+    echo "hostname=$(hostname -f 2>/dev/null || hostname)"
+    echo "serial=${serial}"
+    echo "expiry=${expiry}"
+    echo "rhel_version=$(cat /etc/redhat-release 2>/dev/null || echo unknown)"
+  } > "${tmpdir}/MANIFEST"
+
+  tar czf "${outfile}" -C "${tmpdir}" .
+  chmod 600 "${outfile}"
+
+  info "Exported to: ${outfile}"
+  echo ""
+  warn "This file contains your RHEL subscription credentials."
+  warn "Transfer securely (scp/sftp) and delete after import."
+  echo ""
+  echo -e "  Next step on mirror server:"
+  echo -e "  ${CYAN}sudo rhel-cert-install --import ${outfile}${RESET}"
+}
+
+# ── Import (run on mirror server) ─────────────────────────────────────────────
+do_import() {
+  local infile="$1"
+
+  [[ -f "${infile}" ]] || die "File not found: ${infile}"
+  [[ ${EUID} -eq 0 ]] || die "Root privileges required. Re-run with sudo."
+
+  local tmpdir
+  tmpdir=$(mktemp -d)
+  trap "rm -rf '${tmpdir}'" EXIT
+
+  tar xzf "${infile}" -C "${tmpdir}"
+
+  for f in entitlement.pem entitlement-key.pem redhat-uep.pem; do
+    [[ -f "${tmpdir}/${f}" ]] || die "Missing from archive: ${f}"
+  done
+
+  mkdir -p "${CERT_DIR}"
+  chmod 700 "${CERT_DIR}"
+
+  install -m 600 "${tmpdir}/entitlement.pem"     "${CERT_DIR}/entitlement.pem"
+  install -m 600 "${tmpdir}/entitlement-key.pem" "${CERT_DIR}/entitlement-key.pem"
+  install -m 644 "${tmpdir}/redhat-uep.pem"      "${CERT_DIR}/redhat-uep.pem"
+
+  if [[ -f "${tmpdir}/MANIFEST" ]]; then
+    echo ""
+    grep -v '^#' "${tmpdir}/MANIFEST" | while IFS='=' read -r k v; do
+      printf "  %-15s %s\n" "${k}:" "${v}"
+    done
+    echo ""
+  fi
+
+  local expiry
+  expiry=$(openssl x509 -in "${CERT_DIR}/entitlement.pem" -noout -enddate 2>/dev/null \
+    | cut -d= -f2 || echo "unknown")
+
+  info "Certificates installed to: ${CERT_DIR}"
+  info "Certificate expiry: ${expiry}"
+  echo ""
+  echo "  Reference in your .conf files:"
+  echo -e "  ${CYAN}REPO_RHEL_CERT=\"${CERT_DIR}/entitlement.pem\"${RESET}"
+  echo -e "  ${CYAN}REPO_RHEL_KEY=\"${CERT_DIR}/entitlement-key.pem\"${RESET}"
+  echo ""
+  echo -e "  Test with: ${CYAN}rhel-cert-install --validate${RESET}"
+}
+
+# ── Status ────────────────────────────────────────────────────────────────────
+do_status() {
+  echo ""
+  echo -e "${BOLD}RHEL Entitlement Certificate Status${RESET}"
+  echo "──────────────────────────────────────────"
+
+  if [[ ! -d "${CERT_DIR}" ]]; then
+    warn "No cert directory at ${CERT_DIR}"
+    echo "  Run: sudo rhel-cert-install --import <tarball>"
+    return
+  fi
+
+  local found=false
+  for certfile in "${CERT_DIR}"/*.pem; do
+    [[ -f "${certfile}" ]]                         || continue
+    [[ "${certfile}" == *-key.pem ]]               && continue
+    [[ "$(basename "${certfile}")" == "redhat-uep.pem" ]] && continue
+    found=true
+
+    local subject expiry not_before serial
+    subject=$(openssl x509 -in "${certfile}" -noout -subject 2>/dev/null \
+      | sed 's/subject=//' || echo "(unreadable)")
+    expiry=$(openssl x509 -in "${certfile}" -noout -enddate 2>/dev/null \
+      | cut -d= -f2 || echo "unknown")
+    not_before=$(openssl x509 -in "${certfile}" -noout -startdate 2>/dev/null \
+      | cut -d= -f2 || echo "unknown")
+    serial=$(openssl x509 -in "${certfile}" -noout -serial 2>/dev/null \
+      | cut -d= -f2 || echo "unknown")
+
+    echo ""
+    echo -e "  ${BOLD}$(basename "${certfile}")${RESET}"
+    printf "    %-14s %s\n" "Subject:"    "${subject}"
+    printf "    %-14s %s\n" "Serial:"     "${serial}"
+    printf "    %-14s %s\n" "Valid from:" "${not_before}"
+
+    local expiry_epoch now_epoch days_left
+    expiry_epoch=$(date -d "${expiry}" +%s 2>/dev/null || echo 0)
+    now_epoch=$(date +%s)
+    days_left=$(( (expiry_epoch - now_epoch) / 86400 ))
+
+    if   [[ ${days_left} -lt 0 ]];  then
+      printf "    %-14s ${RED}%s (EXPIRED %d days ago)${RESET}\n" \
+        "Expires:" "${expiry}" "$(( -days_left ))"
+    elif [[ ${days_left} -lt 30 ]]; then
+      printf "    %-14s ${YELLOW}%s (%d days — renew soon!)${RESET}\n" \
+        "Expires:" "${expiry}" "${days_left}"
+    else
+      printf "    %-14s ${GREEN}%s (%d days remaining)${RESET}\n" \
+        "Expires:" "${expiry}" "${days_left}"
+    fi
+  done
+
+  ${found} || warn "No entitlement certs found in ${CERT_DIR}"
+
+  echo ""
+  if [[ -f "${CERT_DIR}/redhat-uep.pem" ]]; then
+    local ca_expiry
+    ca_expiry=$(openssl x509 -in "${CERT_DIR}/redhat-uep.pem" -noout -enddate 2>/dev/null \
+      | cut -d= -f2 || echo "unknown")
+    info "Red Hat CA cert present (expires: ${ca_expiry})"
+  else
+    warn "Red Hat CA cert missing: ${CERT_DIR}/redhat-uep.pem"
+  fi
+  echo ""
+}
+
+# ── Validate CDN connectivity ─────────────────────────────────────────────────
+do_validate() {
+  local test_url="${1:-https://cdn.redhat.com/content/dist/rhel9/9/x86_64/baseos/os/repodata/repomd.xml}"
+
+  [[ -f "${CERT_DIR}/entitlement.pem" ]]     || die "No cert: ${CERT_DIR}/entitlement.pem"
+  [[ -f "${CERT_DIR}/entitlement-key.pem" ]] || die "No key:  ${CERT_DIR}/entitlement-key.pem"
+
+  log "Testing CDN connectivity…"
+  log "URL: ${test_url}"
+
+  local ca_arg=""
+  [[ -f "${CERT_DIR}/redhat-uep.pem" ]] && ca_arg="--cacert ${CERT_DIR}/redhat-uep.pem"
+
+  # shellcheck disable=SC2086
+  if curl -fsSL --connect-timeout 15 \
+       --cert "${CERT_DIR}/entitlement.pem" \
+       --key  "${CERT_DIR}/entitlement-key.pem" \
+       ${ca_arg} \
+       "${test_url}" -o /dev/null; then
+    info "Successfully connected to Red Hat CDN"
+    info "Certificates are valid and working"
+  else
+    err "Connection failed. Possible causes:"
+    err "  - Certificate expired (run: rhel-cert-install --status)"
+    err "  - Subscription doesn't cover this repo"
+    err "  - No network path to cdn.redhat.com"
+    exit 1
+  fi
+}
+
+# ── Renewal guide ─────────────────────────────────────────────────────────────
+do_renew() {
+  echo ""
+  echo -e "${BOLD}RHEL Certificate Renewal Guide${RESET}"
+  echo "───────────────────────────────────────────"
+  echo ""
+  echo "Entitlement certs are renewed on the registered RHEL system."
+  echo "The mirror server never needs subscription-manager."
+  echo ""
+  echo -e "${BOLD}Step 1${RESET} — On the registered RHEL system:"
+  echo "  sudo subscription-manager refresh"
+  echo "  sudo subscription-manager attach --auto"
+  echo ""
+  echo -e "${BOLD}Step 2${RESET} — Export the refreshed certs:"
+  echo "  rhel-cert-install --export /tmp/rhel-certs-new.tar.gz"
+  echo "  scp /tmp/rhel-certs-new.tar.gz mirror-server:/tmp/"
+  echo ""
+  echo -e "${BOLD}Step 3${RESET} — On the mirror server:"
+  echo "  sudo rhel-cert-install --import /tmp/rhel-certs-new.tar.gz"
+  echo "  rhel-cert-install --validate"
+  echo ""
+  echo -e "${BOLD}Step 4${RESET} — Force a re-sync:"
+  echo "  sudo -u mirror mirror-sync --force rhel-baseos rhel-appstream"
+  echo ""
+  warn "Set a calendar reminder before the next expiry date shown in --status."
+}
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+[[ $# -eq 0 ]] && { usage; exit 0; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --export)   do_export   "${2:?'--export requires a filename'}"; shift 2 ;;
+    --import)   do_import   "${2:?'--import requires a filename'}"; shift 2 ;;
+    --status)   do_status;  shift ;;
+    --validate)
+      shift
+      if [[ $# -gt 0 && "$1" != --* ]]; then
+        do_validate "$1"; shift
+      else
+        do_validate
+      fi
+      ;;
+    --renew)    do_renew;   shift ;;
+    --cert-dir) CERT_DIR="$2"; shift 2 ;;
+    -h|--help)  usage; exit 0 ;;
+    *) die "Unknown option: $1. Use --help." ;;
+  esac
+done
